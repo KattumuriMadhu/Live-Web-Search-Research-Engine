@@ -130,6 +130,11 @@ class SearchQueue:
             conversation_id=conversation_id, role="user", content=query
         )
 
+        # Check if OpenAI API Key is missing
+        if item.search_service.openai_service.client.api_key == "EMPTY_API_KEY_PLACEHOLDER":
+            await self._process_without_api_key(item, start_time)
+            return
+
         try:
             # 1. Check if running in Deep Research Mode
             is_deep_research = (item.mode == "research")
@@ -670,5 +675,138 @@ class SearchQueue:
             await local_conv_service.auto_generate_title(conversation_id, query)
 
         # Log performance analytics
+        execution_time = time.time() - start_time
+        await item.analytics_service.log_search(query, execution_time)
+
+    async def _process_without_api_key(self, item: QueueItem, start_time: float) -> None:
+        conversation_id = item.conversation_id
+        query = item.query
+        
+        # 1. Update progress
+        await item.websocket_manager.broadcast_progress(
+            conversation_id, "searching", "OpenAI API Key is missing. Running search & scraping directly without LLM..."
+        )
+        
+        # 2. Perform search (pass None for openai_service to avoid LLM optimization call)
+        search_results = await item.search_service.search_agent.perform_search(query, None)
+        if not search_results:
+            fallback_text = (
+                "⚠️ **OpenAI API Key is missing.**\n\n"
+                "I performed a search but could not retrieve any relevant web pages. Please try another query."
+            )
+            await self._stream_general_reply(item, fallback_text, start_time, item.conv_service)
+            return
+
+        # 3. Scrape concurrently
+        await item.websocket_manager.broadcast_progress(
+            conversation_id, 
+            "scraping", 
+            f"Found {len(search_results[:10])} pages. Scraping text content concurrently..."
+        )
+        urls = [res["url"] for res in search_results[:10]]
+        scrape_tasks = [item.search_service.web_scraper.scrape_url(url) for url in urls]
+        html_contents = await asyncio.gather(*scrape_tasks)
+
+        # 4. Extract content
+        await item.websocket_manager.broadcast_progress(
+            conversation_id, "ranking", "Extracting clean body blocks and ranking relevance..."
+        )
+        scraped_sources = []
+        for i, html in enumerate(html_contents):
+            url = urls[i]
+            if not html:
+                continue
+            parsed = item.search_service.content_extractor.extract_content(html)
+            if parsed["content"]:
+                scraped_sources.append({
+                    "title": parsed["title"],
+                    "url": url,
+                    "content": parsed["content"]
+                })
+
+        # 5. Rank content
+        ranked_sources = item.search_service.source_ranker.rank_sources(query, scraped_sources)
+        if not ranked_sources:
+            ranked_sources = item.search_service.source_ranker.rank_sources(
+                query, 
+                [{"title": r["title"], "url": r["url"], "content": r["description"]} for r in search_results]
+            )
+
+        # 6. Synthesize static response
+        await item.websocket_manager.broadcast_progress(
+            conversation_id, "summarizing", "Compiling scraped results listing..."
+        )
+        
+        # Format sources for UI
+        sources_response = []
+        for idx, src in enumerate(ranked_sources):
+            desc = src.get("content", "")[:180] + "..." if len(src.get("content", "")) > 180 else src.get("content", "")
+            sources_response.append({
+                "title": f"[{idx + 1}] {src['title']}",
+                "url": src["url"],
+                "description": desc
+            })
+
+        answer = (
+            "⚠️ **OpenAI API Key is missing.** Conversational synthesis is disabled, but live web search and scraping were completed successfully.\n\n"
+            "### Real-Time Search Results:\n\n"
+        )
+        for idx, src in enumerate(ranked_sources[:5]):
+            snippet = src.get("content", "")[:350].strip()
+            answer += f"**{idx + 1}. [{src['title']}]({src['url']})**\n"
+            if snippet:
+                answer += f"> {snippet}...\n\n"
+
+        # Stream answer
+        words = answer.split(" ")
+        for word in words:
+            chunk = word + " "
+            await item.websocket_manager.broadcast_token(conversation_id, chunk)
+            await asyncio.sleep(0.01)
+
+        search_payload = {
+            "answer": answer,
+            "sources": sources_response,
+            "raw_data": {
+                "search_query": query,
+                "sources_scraped": len(scraped_sources),
+                "sources_ranked": len(ranked_sources),
+                "full_ranked_payloads": ranked_sources,
+                "api_key_missing": True
+            }
+        }
+
+        # Save to DB
+        raw_data_id = await item.history_service.save_search(
+            query=query,
+            answer=answer,
+            response_json=search_payload
+        )
+
+        assistant_message = await item.conv_service.add_message(
+            conversation_id=conversation_id, role="assistant", content=answer
+        )
+        if sources_response or raw_data_id:
+            assistant_message.sources_json = sources_response
+            assistant_message.raw_data_id = raw_data_id
+            await item.conv_service.db.commit()
+
+        # Broadcast complete
+        complete_payload = {
+            "answer": answer,
+            "sources": sources_response,
+            "raw_data_id": raw_data_id
+        }
+        await item.websocket_manager.broadcast_complete(conversation_id, complete_payload)
+
+        # Generate a quick static title for new conversation
+        conversation = await item.conv_service.get_conversation_by_id(conversation_id)
+        if conversation and conversation.title == "New Conversation":
+            # Quick static title from query
+            words_query = query.split()
+            title = " ".join(words_query[:4]) + ("..." if len(words_query) > 4 else "")
+            conversation.title = title
+            await item.conv_service.db.commit()
+
         execution_time = time.time() - start_time
         await item.analytics_service.log_search(query, execution_time)

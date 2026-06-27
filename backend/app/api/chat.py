@@ -120,6 +120,105 @@ async def send_chat_message(
             detail=f"Conversation with ID {conversation_id} not found",
         )
 
+    # Check if OpenAI API Key is missing
+    if openai_service.client.api_key == "EMPTY_API_KEY_PLACEHOLDER":
+        # Save user message
+        await conv_service.add_message(
+            conversation_id=conversation_id, role="user", content=user_prompt
+        )
+
+        search_results = await search_service.search_agent.perform_search(user_prompt, None)
+        if not search_results:
+            answer = (
+                "⚠️ **OpenAI API Key is missing.**\n\n"
+                "I performed a search but could not retrieve any relevant web pages. Please try another query."
+            )
+            sources_response = []
+        else:
+            urls = [res["url"] for res in search_results[:5]]
+            scrape_tasks = [search_service.web_scraper.scrape_url(url) for url in urls]
+            import asyncio
+            html_contents = await asyncio.gather(*scrape_tasks)
+
+            scraped_sources = []
+            for i, html in enumerate(html_contents):
+                url = urls[i]
+                if not html:
+                    continue
+                parsed = search_service.content_extractor.extract_content(html)
+                if parsed["content"]:
+                    scraped_sources.append({
+                        "title": parsed["title"],
+                        "url": url,
+                        "content": parsed["content"]
+                    })
+
+            ranked_sources = search_service.source_ranker.rank_sources(user_prompt, scraped_sources)
+            if not ranked_sources:
+                ranked_sources = search_service.source_ranker.rank_sources(
+                    user_prompt, 
+                    [{"title": r["title"], "url": r["url"], "content": r["description"]} for r in search_results]
+                )
+
+            sources_response = []
+            for idx, src in enumerate(ranked_sources):
+                desc = src.get("content", "")[:180] + "..." if len(src.get("content", "")) > 180 else src.get("content", "")
+                sources_response.append({
+                    "title": f"[{idx + 1}] {src['title']}",
+                    "url": src["url"],
+                    "description": desc
+                })
+
+            answer = (
+                "⚠️ **OpenAI API Key is missing.** Conversational synthesis is disabled, but live web search and scraping were completed successfully.\n\n"
+                "### Real-Time Search Results:\n\n"
+            )
+            for idx, src in enumerate(ranked_sources[:5]):
+                snippet = src.get("content", "")[:350].strip()
+                answer += f"**{idx + 1}. [{src['title']}]({src['url']})**\n"
+                if snippet:
+                    answer += f"> {snippet}...\n\n"
+
+        raw_data_payload = {
+            "answer": answer,
+            "sources": sources_response,
+            "raw_data": {
+                "search_query": user_prompt,
+                "api_key_missing": True
+            }
+        }
+
+        raw_data_id = await history_service.save_search(
+            query=user_prompt,
+            answer=answer,
+            response_json=raw_data_payload
+        )
+
+        assistant_message = await conv_service.add_message(
+            conversation_id=conversation_id, role="assistant", content=answer
+        )
+        if sources_response or raw_data_id:
+            assistant_message.sources_json = sources_response
+            assistant_message.raw_data_id = raw_data_id
+            await conv_service.db.commit()
+
+        if conversation.title == "New Conversation":
+            words_query = user_prompt.split()
+            conversation.title = " ".join(words_query[:4]) + ("..." if len(words_query) > 4 else "")
+            await conv_service.db.commit()
+
+        execution_time = time.time() - start_time
+        await analytics_service.log_search(user_prompt, execution_time)
+
+        return {
+            "answer": answer,
+            "sources": sources_response,
+            "raw_data": {},
+            "raw_data_id": raw_data_id,
+            "confidence": None,
+            "supporting_evidence": []
+        }
+
     # Classify query routing intent
     route_intent = await router_service.determine_routing(user_prompt)
     is_deep_research = (payload.mode == "research") or route_intent in ["deep_research", "comparative_analysis", "fact_verification"]
